@@ -17,9 +17,11 @@ if "--benchmark-latency" in sys.argv:
         os.environ[_env_key] = "1"
 
 import argparse
+import csv
 import io
 import json
 import time
+import warnings
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -38,8 +40,20 @@ from src.models import build_model
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Evaluate a trained model or analyze teacher complementarity.")
-    parser.add_argument("--checkpoint", type=Path, default=None, help="Path to model checkpoint (best.pt).")
+    parser = argparse.ArgumentParser(description="Evaluate trained models or analyze teacher complementarity.")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="Path to a single model checkpoint (best.pt).",
+    )
+    parser.add_argument(
+        "--checkpoints",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="One or more checkpoints for pooled CPU latency benchmarking (e.g., seeds 0..4).",
+    )
     parser.add_argument("--data", type=Path, default=None, help="Dataset root containing train/val/test.")
     parser.add_argument("--split", choices=("val", "test"), default="test")
     parser.add_argument("--output", type=Path, required=True, help="Directory for evaluation results.")
@@ -94,62 +108,147 @@ def stratified_indices(targets: np.ndarray, n_samples: int, seed: int) -> np.nda
     return indices
 
 
-def benchmark_cpu_latency(
-    model: torch.nn.Module,
-    dataset,
-    img_size: int,
-    n_samples: int,
-    warmup: int,
-    seed: int,
-    cpu_core: int | None,
-) -> dict:
-    """Single-thread FP32 end-to-end latency from in-memory encoded image bytes to predicted class."""
+def configure_single_thread_cpu(cpu_core: int | None) -> dict:
+    """Configure single-thread CPU execution and optional core affinity."""
     torch.set_num_threads(1)
     try:
         torch.set_num_interop_threads(1)
-    except RuntimeError:
-        pass
+    except RuntimeError as exc:
+        warnings.warn(f"Could not set torch inter-op threads to 1: {exc}", RuntimeWarning)
+
+    affinity = None
     if cpu_core is not None:
         try:
             import psutil
 
-            psutil.Process().cpu_affinity([cpu_core])
+            proc = psutil.Process()
+            proc.cpu_affinity([cpu_core])
+            affinity = proc.cpu_affinity()
         except ImportError as exc:
             raise RuntimeError("psutil is required when --cpu-core is specified.") from exc
+    else:
+        try:
+            import psutil
 
-    cpu_model = model.float().cpu().eval()
+            affinity = psutil.Process().cpu_affinity()
+        except ImportError:
+            affinity = None
+
+    return {
+        "torch_num_threads": torch.get_num_threads(),
+        "torch_interop_threads": torch.get_num_interop_threads(),
+        "cpu_affinity": affinity,
+    }
+
+
+def benchmark_checkpoints_cpu_latency(
+    checkpoint_paths: list[Path],
+    data_root: Path,
+    split: str,
+    n_samples: int,
+    warmup: int,
+    seed: int,
+    cpu_core: int | None,
+    output_dir: Path,
+) -> dict:
+    """Single-thread FP32 end-to-end latency across one or more checkpoints with pooled statistics."""
+    env_info = configure_single_thread_cpu(cpu_core)
+
+    first_ckpt = torch.load(checkpoint_paths[0], map_location="cpu", weights_only=False)
+    img_size = int(first_ckpt.get("img_size", 256))
+    dataset = load_split(data_root, split, img_size=img_size, indexed=False)
+    if first_ckpt["classes"] != dataset.classes:
+        raise RuntimeError(f"Class order mismatch for checkpoint: {checkpoint_paths[0]}")
+
     transform = build_transform(img_size)
     indices = stratified_indices(np.asarray(dataset.targets), n_samples, seed)
     blobs = [Path(dataset.samples[int(idx)][0]).read_bytes() for idx in indices]
 
-    def predict_one(raw_bytes: bytes) -> int:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
-            tensor = transform(img.convert("RGB")).unsqueeze(0)
-        return int(cpu_model(tensor).argmax(dim=1).item())
+    per_sample_rows: list[dict] = []
+    per_checkpoint_summary: list[dict] = []
+    pooled_latencies: list[float] = []
 
-    with torch.inference_mode():
-        for i in range(min(warmup, len(blobs))):
-            predict_one(blobs[i])
-        latencies_ms = []
-        for raw_bytes in blobs:
-            t0 = time.perf_counter_ns()
-            predict_one(raw_bytes)
-            latencies_ms.append((time.perf_counter_ns() - t0) / 1e6)
+    for ckpt_idx, ckpt_path in enumerate(checkpoint_paths):
+        ckpt = first_ckpt if ckpt_idx == 0 else torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if ckpt["classes"] != dataset.classes:
+            raise RuntimeError(f"Class order mismatch for checkpoint: {ckpt_path}")
+        if int(ckpt.get("img_size", 256)) != img_size:
+            raise RuntimeError(f"Image size mismatch for checkpoint: {ckpt_path}")
 
-    arr = np.asarray(latencies_ms, dtype=np.float64)
-    return {
-        "n_samples": len(blobs),
+        model = build_model(
+            arch=ckpt["arch"],
+            variant=ckpt.get("variant", "direct"),
+            num_classes=len(ckpt["classes"]),
+            pretrained=False,
+        )
+        model.load_state_dict(ckpt["state_dict"], strict=True)
+        cpu_model = model.float().cpu().eval()
+
+        def predict_one(raw_bytes: bytes) -> int:
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                tensor = transform(img.convert("RGB")).unsqueeze(0)
+            return int(cpu_model(tensor).argmax(dim=1).item())
+
+        with torch.inference_mode():
+            for i in range(min(warmup, len(blobs))):
+                predict_one(blobs[i])
+            run_latencies: list[float] = []
+            for sample_idx, raw_bytes in zip(indices, blobs):
+                t0 = time.perf_counter_ns()
+                pred = predict_one(raw_bytes)
+                elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
+                run_latencies.append(elapsed_ms)
+                per_sample_rows.append(
+                    {
+                        "checkpoint": str(ckpt_path),
+                        "seed": ckpt.get("seed"),
+                        "sample_index": int(sample_idx),
+                        "latency_ms": elapsed_ms,
+                        "prediction": pred,
+                    }
+                )
+
+        pooled_latencies.extend(run_latencies)
+        arr = np.asarray(run_latencies, dtype=np.float64)
+        per_checkpoint_summary.append(
+            {
+                "checkpoint": str(ckpt_path),
+                "seed": ckpt.get("seed"),
+                "n_samples": len(run_latencies),
+                "p50_ms": float(np.median(arr)),
+                "p90_ms": float(np.percentile(arr, 90)),
+                "mean_ms": float(np.mean(arr)),
+            }
+        )
+
+    with (output_dir / "latency_samples.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=["checkpoint", "seed", "sample_index", "latency_ms", "prediction"],
+        )
+        writer.writeheader()
+        writer.writerows(per_sample_rows)
+
+    pooled = np.asarray(pooled_latencies, dtype=np.float64)
+    summary = {
+        **env_info,
+        "num_checkpoints": len(checkpoint_paths),
+        "samples_per_checkpoint": len(blobs),
+        "total_measurements": len(pooled),
         "warmup": min(warmup, len(blobs)),
-        "p50_ms": float(np.median(arr)),
-        "p90_ms": float(np.percentile(arr, 90)),
-        "mean_ms": float(np.mean(arr)),
+        "p50_ms": float(np.median(pooled)),
+        "p90_ms": float(np.percentile(pooled, 90)),
+        "mean_ms": float(np.mean(pooled)),
+        "per_checkpoint": per_checkpoint_summary,
     }
+    (output_dir / "latency_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
 
 
-def evaluate_checkpoint(args: argparse.Namespace) -> dict:
-    if args.checkpoint is None or args.data is None:
-        raise ValueError("--checkpoint and --data are required for model evaluation.")
-    ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+def evaluate_checkpoint(args: argparse.Namespace, ckpt_path: Path) -> dict:
+    if args.data is None:
+        raise ValueError("--data is required for model evaluation.")
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     img_size = int(ckpt.get("img_size", 256))
     dataset = load_split(args.data, args.split, img_size=img_size, indexed=False)
     if ckpt["classes"] != dataset.classes:
@@ -209,17 +308,6 @@ def evaluate_checkpoint(args: argparse.Namespace) -> dict:
         "gflops": gflops,
         "per_class_f1": metrics["per_class_f1"],
     }
-    if args.benchmark_latency:
-        result["cpu_latency"] = benchmark_cpu_latency(
-            model=model,
-            dataset=dataset,
-            img_size=img_size,
-            n_samples=args.latency_samples,
-            warmup=args.warmup,
-            seed=args.latency_seed,
-            cpu_core=args.cpu_core,
-        )
-
     (args.output / f"{args.split}_metrics.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
 
@@ -259,11 +347,37 @@ def run_complementarity(args: argparse.Namespace) -> dict:
 def main() -> None:
     args = parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    if not args.checkpoint and not args.complementarity:
-        raise ValueError("Specify --checkpoint for model evaluation, --complementarity for teacher analysis, or both.")
+    if not args.checkpoint and not args.checkpoints and not args.complementarity:
+        raise ValueError("Specify --checkpoint, --checkpoints (with --benchmark-latency), or --complementarity.")
+
     outputs = {}
     if args.checkpoint is not None:
-        outputs["evaluation"] = evaluate_checkpoint(args)
+        outputs["evaluation"] = evaluate_checkpoint(args, args.checkpoint)
+
+    if args.benchmark_latency:
+        if args.data is None:
+            raise ValueError("--data is required when --benchmark-latency is set.")
+        ckpt_list = list(args.checkpoints) if args.checkpoints else ([args.checkpoint] if args.checkpoint else [])
+        if not ckpt_list:
+            raise ValueError("Specify --checkpoint or --checkpoints when --benchmark-latency is set.")
+        latency_summary = benchmark_checkpoints_cpu_latency(
+            checkpoint_paths=ckpt_list,
+            data_root=args.data,
+            split=args.split,
+            n_samples=args.latency_samples,
+            warmup=args.warmup,
+            seed=args.latency_seed,
+            cpu_core=args.cpu_core,
+            output_dir=args.output,
+        )
+        outputs["cpu_latency"] = latency_summary
+        if "evaluation" in outputs:
+            outputs["evaluation"]["cpu_latency"] = latency_summary
+            (args.output / f"{args.split}_metrics.json").write_text(
+                json.dumps(outputs["evaluation"], indent=2),
+                encoding="utf-8",
+            )
+
     if args.complementarity:
         outputs["complementarity"] = run_complementarity(args)
     print(json.dumps(outputs, indent=2), flush=True)

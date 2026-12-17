@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import platform
 import sys
 import time
 from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
+import timm
 import torch
 from torch.utils.data import DataLoader
 
@@ -22,6 +24,13 @@ from src.data import compute_class_weights, load_split, seed_worker, set_seed
 from src.distillation import cosine_warmup_lr, ctd_loss, fuse_teacher_logits
 from src.metrics import classification_metrics, compute_gflops, count_parameters
 from src.models import BACKBONE_SPECS, build_model
+
+# Validation-selected (beta, lambda, temperature) per backbone.
+ARCH_DEFAULTS = {
+    "mv4": (0.5, 0.25, 4.0),
+    "convnext": (0.6, 0.50, 2.0),
+    "r18fpn": (0.7, 0.75, 4.0),
+}
 
 
 def parse_args() -> argparse.Namespace:
@@ -42,9 +51,24 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Path to IC-Dual teacher checkpoint (best.pt) or cached train_logits.npz.",
     )
-    parser.add_argument("--beta", type=float, default=0.5, help="Fusion weight on Direct logits for CTD.")
-    parser.add_argument("--lam", type=float, default=0.25, help="Distillation loss weight lambda (Eq. 11).")
-    parser.add_argument("--temperature", type=float, default=4.0, help="Softmax temperature T (Eqs. 8-10).")
+    parser.add_argument(
+        "--beta",
+        type=float,
+        default=None,
+        help="Fusion weight on Direct logits for CTD (defaults to the validation-selected value for --arch).",
+    )
+    parser.add_argument(
+        "--lam",
+        type=float,
+        default=None,
+        help="Distillation loss weight lambda in Eq. 11 (defaults to the validation-selected value for --arch).",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Softmax temperature T in Eqs. 8-10 (defaults to the validation-selected value for --arch).",
+    )
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1.0 / 3000.0)
@@ -129,6 +153,14 @@ def evaluate(
 
 def main() -> None:
     args = parse_args()
+    default_beta, default_lam, default_temp = ARCH_DEFAULTS[args.arch]
+    if args.beta is None:
+        args.beta = default_beta
+    if args.lam is None:
+        args.lam = default_lam
+    if args.temperature is None:
+        args.temperature = default_temp
+
     device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
     use_amp = device.type == "cuda"
     args.output.mkdir(parents=True, exist_ok=True)
@@ -280,6 +312,19 @@ def main() -> None:
                 "classes": train_set.classes,
                 "val_accuracy": val_metrics["accuracy"],
                 "val_macro_f1": val_metrics["macro_f1"],
+                "config": {
+                    "epochs": args.epochs,
+                    "batch_size": args.batch_size,
+                    "lr": args.lr,
+                    "weight_decay": args.weight_decay,
+                    "patience": args.patience,
+                    "amp": use_amp,
+                },
+                "versions": {
+                    "python": platform.python_version(),
+                    "torch": torch.__version__,
+                    "timm": timm.__version__,
+                },
                 "state_dict": student.state_dict(),
             }
             torch.save(checkpoint, args.output / "best.pt")

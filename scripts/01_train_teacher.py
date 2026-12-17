@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import platform
 import sys
 import time
 from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
+import timm
 import torch
 from torch.utils.data import DataLoader
 
@@ -171,6 +173,19 @@ def main() -> None:
                 "classes": train_set.classes,
                 "val_accuracy": val_metrics["accuracy"],
                 "val_macro_f1": val_metrics["macro_f1"],
+                "config": {
+                    "epochs": args.epochs,
+                    "batch_size": args.batch_size,
+                    "lr": args.lr,
+                    "weight_decay": args.weight_decay,
+                    "patience": args.patience,
+                    "amp": use_amp,
+                },
+                "versions": {
+                    "python": platform.python_version(),
+                    "torch": torch.__version__,
+                    "timm": timm.__version__,
+                },
                 "state_dict": model.state_dict(),
             }
             torch.save(checkpoint, args.output / "best.pt")

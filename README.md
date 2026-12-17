@@ -19,18 +19,22 @@ DualView-CTD/
     ├── 01_train_teacher.py   # Train Direct or IC-Dual teacher and cache logits
     ├── 02_sweep_fusion.py    # Validation sweep for fusion weight beta
     ├── 03_train_student.py   # Train single-stream student (Direct-KD, IC-KD, or CTD)
-    └── 04_evaluate.py        # Test metrics, Params/FLOPs, CPU latency, complementarity analysis
+    └── 04_evaluate.py        # Test metrics, Params/FLOPs, pooled CPU latency, complementarity analysis
 ```
 
 ## Environment
 
-Experiments were run with Python 3.11 and PyTorch 2.11 (CUDA 12.8). Install the core dependencies with:
+Tested with Python 3.11, PyTorch 2.11 (CUDA 12.8), torchvision 0.26, and `timm` 1.0.28. Install a CUDA-enabled PyTorch build matching your system, then install the core requirements:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Optional: install `psutil` if you want to pin CPU affinity via `--cpu-core` during latency benchmarking.
+For pinned single-core CPU latency benchmarking (`--cpu-core`), also install `psutil`:
+
+```bash
+pip install psutil
+```
 
 ## Dataset Preparation
 
@@ -45,22 +49,24 @@ data/malnet-images-tiny/
 
 ## Usage
 
-All experiments resize inputs to `256 x 256` with ImageNet normalization and no data augmentation, using AdamW (`lr=3.333e-4`, `weight_decay=0.01`), 3-epoch linear warmup with cosine decay over 20 epochs, early stopping (`patience=10` on validation macro-F1), batch size 256, and five seeds (`0..4`).
+All experiments resize inputs to `256 x 256` with ImageNet normalization and no data augmentation, using AdamW (`lr=3.333e-4`, `weight_decay=0.01`), CUDA FP16 automatic mixed precision, batch size 256, and five seeds (`0..4`). At epoch `t` in `1..20`, the learning rate follows `lr0 * min(1, t / 3) * (0.01 + 0.99 * 0.5 * (1 + cos(pi * (t - 1) / 19)))`, with early stopping (`patience=10` on validation macro-F1). Best-effort determinism is configured via `torch.use_deterministic_algorithms(True, warn_only=True)`.
 
 Supported `--arch` values: `mv4` (`MobileNetV4-Conv-S`), `convnext` (`ConvNeXt V2-Atto`), and `r18fpn` (`ResNet18+FPN`).
 
 ### 1. Train Direct and IC-Dual Teachers
 
 ```bash
-python scripts/01_train_teacher.py \
-  --data data/malnet-images-tiny \
-  --arch mv4 --variant direct --seed 0 \
-  --output runs/mv4/direct_seed0
+for s in 0 1 2 3 4; do
+  python scripts/01_train_teacher.py \
+    --data data/malnet-images-tiny \
+    --arch mv4 --variant direct --seed $s \
+    --output runs/mv4/direct_seed$s
 
-python scripts/01_train_teacher.py \
-  --data data/malnet-images-tiny \
-  --arch mv4 --variant ic_dual --seed 0 \
-  --output runs/mv4/ic_dual_seed0
+  python scripts/01_train_teacher.py \
+    --data data/malnet-images-tiny \
+    --arch mv4 --variant ic_dual --seed $s \
+    --output runs/mv4/ic_dual_seed$s
+done
 ```
 
 Each run saves `best.pt`, `val_logits.npz`, `train_logits.npz`, `history.csv`, and `summary.json`.
@@ -75,7 +81,7 @@ python scripts/02_sweep_fusion.py \
   --output runs/mv4/beta_sweep
 ```
 
-Validation-selected distillation settings per backbone:
+Validation-selected distillation settings per backbone (applied automatically by `03_train_student.py` for each `--arch` unless overridden):
 
 | Backbone (`--arch`) | `timm` Identifier | `beta` | `lambda` | `T` |
 | --- | --- | :---: | :---: | :---: |
@@ -83,31 +89,45 @@ Validation-selected distillation settings per backbone:
 | `convnext` | `convnextv2_atto.fcmae_ft_in1k` | 0.6 | 0.50 | 2 |
 | `r18fpn` | `resnet18.tv_in1k` | 0.7 | 0.75 | 4 |
 
-### 3. Train Single-Stream Student
+### 3. Train Single-Stream Students
 
 ```bash
-python scripts/03_train_student.py \
-  --data data/malnet-images-tiny \
-  --arch mv4 --method ctd \
-  --direct-teacher runs/mv4/direct_seed0/train_logits.npz \
-  --ic-teacher runs/mv4/ic_dual_seed0/train_logits.npz \
-  --beta 0.5 --lam 0.25 --temperature 4 --seed 0 \
-  --output runs/mv4/ctd_seed0
+for s in 0 1 2 3 4; do
+  python scripts/03_train_student.py \
+    --data data/malnet-images-tiny \
+    --arch mv4 --method ctd --seed $s \
+    --direct-teacher runs/mv4/direct_seed$s/train_logits.npz \
+    --ic-teacher runs/mv4/ic_dual_seed$s/train_logits.npz \
+    --output runs/mv4/ctd_seed$s
+done
 ```
 
 For single-teacher ablations, pass `--method direct_kd` (with `--direct-teacher`) or `--method ic_kd` (with `--ic-teacher`). Teacher `.pt` checkpoints are also accepted directly in place of cached `train_logits.npz`.
 
-### 4. Evaluate, Benchmark Latency, and Analyze Complementarity
+### 4. Evaluate, Benchmark Pooled CPU Latency, and Analyze Complementarity
+
+Evaluate each trained model on the test split:
+
+```bash
+for s in 0 1 2 3 4; do
+  python scripts/04_evaluate.py \
+    --data data/malnet-images-tiny --split test \
+    --checkpoint runs/mv4/ctd_seed$s/best.pt \
+    --output runs/mv4/eval_ctd_seed$s
+done
+```
+
+Measure pooled single-core FP32 CPU latency across all five checkpoints (5 × 1,024 = 5,120 timed samples, saved to `latency_samples.csv` and `latency_summary.json`):
 
 ```bash
 python scripts/04_evaluate.py \
   --data data/malnet-images-tiny --split test \
-  --checkpoint runs/mv4/ctd_seed0/best.pt \
-  --benchmark-latency \
-  --output runs/mv4/eval_ctd_seed0
+  --checkpoints runs/mv4/ctd_seed0/best.pt runs/mv4/ctd_seed1/best.pt runs/mv4/ctd_seed2/best.pt runs/mv4/ctd_seed3/best.pt runs/mv4/ctd_seed4/best.pt \
+  --benchmark-latency --cpu-core 0 \
+  --output runs/mv4/latency_ctd
 ```
 
-To compute the four-group teacher complementarity and student accuracy-gain decomposition:
+Compute the four-group teacher complementarity and student accuracy-gain decomposition for a seed (after evaluating the corresponding teacher and student checkpoints):
 
 ```bash
 python scripts/04_evaluate.py \
@@ -122,7 +142,7 @@ python scripts/04_evaluate.py \
 
 ## Main Results on MalNet-Image-Tiny
 
-Five-run mean ± s.d. on the test split (17,486 images). FLOPs denote 2 × MACs at 256 × 256 input; latency is single-thread FP32 CPU median per-sample time (Intel Core Ultra 7 270K Plus).
+Five-run mean ± s.d. on the test split (17,486 images). FLOPs denote 2 × MACs at 256 × 256 input; latency is single-thread FP32 CPU median per-sample time pooled over 5,120 measurements (Intel Core Ultra 7 270K Plus).
 
 | Method | Accuracy (%) | Macro-F1 (%) | Params (M) | FLOPs (G) | Latency (ms) |
 | --- | :---: | :---: | :---: | :---: | :---: |
