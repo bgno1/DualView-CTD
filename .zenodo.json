@@ -1,0 +1,16 @@
+{
+  "title": "DualView-CTD: PyTorch Implementation of Android Malware Classification via Dual-View Modeling and Cross-Teacher Distillation",
+  "description": "PyTorch implementation of Android Malware Classification via Dual-View Modeling and Cross-Teacher Distillation, including Direct and IC-Dual teacher training, validation fusion-weight sweep, cross-teacher distillation, and test/latency evaluation scripts on MalNet-Image-Tiny.",
+  "upload_type": "software",
+  "creators": [
+    {
+      "name": "Zhao, Beigeng",
+      "affiliation": "School of Public Security Information Technology and Intelligence, Criminal Investigation Police University of China"
+    },
+    {
+      "name": "Zhan, Yufei",
+      "affiliation": "School of Public Security Information Technology and Intelligence, Criminal Investigation Police University of China"
+    }
+  ],
+  "license": "MIT"
+}
